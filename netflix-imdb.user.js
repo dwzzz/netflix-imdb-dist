@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         映尺 · Netflix IMDb 评分
 // @namespace    https://github.com/dwzzz/netflix-imdb-dist
-// @version      1.0.8
+// @version      1.0.9
 // @description  在 Netflix 页面显示 IMDb / 豆瓣评分，自动匹配作品，必要时可手动纠正。
 // @antifeature  membership 需要邀请码注册并生成 API key 才能使用；服务完全免费，邀请机制仅用于防止接口被爬虫或滥用。
 // @license      MIT
@@ -30,6 +30,7 @@
  * Supplementary Douban snapshots retain only validated metadata compatible with the confirmed title and link scope.
  * First-time setup links to the public invitation guide and distinguishes an API key from an invitation code.
  * Full-detail matching uses bounded title, year, kind and language hints.
+ * A completed detail miss opens manual IMDb entry from the badge; the match button retries.
  * Ordinary series detail misses reuse the shared ID-only lookup for an explicitly scoped catalog rating.
  * Detail hints use conflict-free title identities and API-compatible locale tags without weakening match evidence.
  * Scoped catalog-series identities retain explicit whole-series scope and never certify an episode or season.
@@ -1351,19 +1352,24 @@
     detailFlights.set(flightKey,job);
     try { return await job; } finally { detailFlights.delete(flightKey); }
   }
-  function showDetail(item, result) {
+  function showDetail(item, result, retried = false) {
     const hasCandidates = !!result.candidates?.length;
-    const messages = {match_timeout:'IMDb 匹配超时，请手动重试',pending:'IMDb 仍在匹配',missing:'IMDb 待匹配',ambiguous:hasCandidates ? 'IMDb 请选择作品' : 'IMDb 暂无可选作品',
+    const messages = {match_timeout:'IMDb 匹配超时，请手动重试',pending:'IMDb 仍在匹配',
+      missing:retried ? 'IMDb 仍未找到匹配' : 'IMDb 未找到匹配',ambiguous:'IMDb 暂无可选作品',
       insufficient_details:'IMDb 详情不足',disabled:'IMDb 名称匹配未启用',unsupported_scope:'IMDb 不支持此层级'};
     const data = result.data ? {...result.data,source:'service'} : null;
-    paint(item,data,data ? undefined : messages[result.status] || 'IMDb 匹配失败');
+    const message = hasCandidates ? 'IMDb 请选择作品' : messages[result.status] || 'IMDb 匹配失败';
+    paint(item,data,data ? undefined : message);
     item.matchButton.hidden = false;
     item.matchButton.textContent = hasCandidates ? '选择匹配作品' : '重新匹配';
     item.matchButton.disabled = false;
     if (result.detail) item.badge.title += '\n详情名称匹配 · '+(result.detail.method === 'user_selected' ? '用户选择' : '自动确认');
-    if (result.status === 'pending') item.badge.title = '仍在匹配，可稍后手动重试；本轮自动查询已停止';
-    if (result.status === 'match_timeout') item.badge.title = '本轮自动查询已停止，点击重新匹配可手动重试';
-    if (result.status === 'ambiguous' && !hasCandidates) item.badge.title += '\n可以手动输入 IMDb 或重新匹配';
+    if (hasCandidates) item.badge.title = '点击角标选择匹配作品';
+    else if (!data) {
+      if (['missing','ambiguous'].includes(result.status)) item.badge.title = '点击角标可手动输入 IMDb 编号或链接';
+      else if (['pending','match_timeout'].includes(result.status)) item.badge.title = '本轮自动查询已停止，点击角标可手动重试';
+      else item.badge.title = '点击角标可重新匹配';
+    }
     if (result.truncated) item.badge.title += hasCandidates ? '\n候选未完整检查，请核对后选择或手动纠正' : '\n搜索结果未完整检查，可以手动输入 IMDb 或重新匹配';
     if (result.selectionExpired) item.badge.title += hasCandidates ? '\n原候选已过期，请重新选择' : '\n原候选已过期，当前暂无可选作品，可以手动输入 IMDb 或重新匹配';
   }
@@ -1380,7 +1386,9 @@
     const run = {}; item.detailRun = run;
     item.detailHints = {...hints,select:undefined}; item.detailBusy = true; item.detailUntil = Infinity;
     item.detailResult = null; item.error = ''; item.matchButton.hidden = false; item.matchButton.disabled = true;
+    item.matchButton.textContent = '匹配中…';
     paint(item,previous,previous ? undefined : 'IMDb 详情匹配中');
+    if (!previous) item.badge.title = '正在查询 IMDb 匹配结果';
     try {
       const result = await detailRequest(item,hints,key,revision,force,epoch);
       if (!detailValid(item,key,revision) || automaticEpoch(item.id) !== epoch) return;
@@ -1409,7 +1417,7 @@
       item.detailResult = result;
       if (result.selectionExpired) item.detailKey = item.detailBase;
       item.detailUntil = result.status === 'ok' ? Date.now()+86400000 : result.retryAt ?? Infinity;
-      showDetail(item,result);
+      showDetail(item,result,force && !hints.select);
       if (result.status === 'match_timeout' && previous) { paint(item,previous); item.badge.title += '\n匹配超时，保留已有评分；可手动重试'; }
     } catch (error) {
       if (!detailValid(item,key,revision) && (item.detailRun !== run || cards.get(item.card) !== item
@@ -1419,7 +1427,8 @@
       item.detailUntil = Infinity;
       item.detailResult = {status:error.budgetExhausted ? 'match_timeout' : 'failed'};
       paint(item,previous,previous ? undefined : error.budgetExhausted ? 'IMDb 匹配超时，请手动重试' : 'IMDb 匹配失败');
-      item.badge.title += '\n'+error.message+(previous ? '；保留已有评分' : '');
+      if (previous) item.badge.title += '\n'+error.message+'；保留已有评分';
+      else item.badge.title = error.message+'\n点击角标可手动重试';
       item.matchButton.textContent = '重新匹配'; item.matchButton.disabled = false;
     } finally {
       if (item.detailRun === run) item.detailBusy = false;
@@ -1447,12 +1456,15 @@
     } catch (error) { lastError = error.message; alert(error.message); }
     finally { editing.delete(item.id); }
   }
-  function detailAction(item) {
+  function detailAction(item, fromBadge = false) {
     if (!ratingsToken || halted) { configure(); return; }
     if (item.detailBusy || !item.detailHints) return;
     const key = item.detailKey, revision = revisions.get(item.id) || 0;
     if (!detailValid(item,key,revision)) { scheduleDetails(item.card); return; }
     const candidates = item.detailResult?.candidates || [];
+    if (fromBadge && !candidates.length && ['missing','ambiguous'].includes(item.detailResult?.status)) {
+      edit(item,true); return;
+    }
     const hints = {...item.detailHints};
     if (candidates.length) {
       const selected = candidatePrompt(candidates);
@@ -1882,11 +1894,11 @@
       item = {card:root,id:metadata.id,title:metadata.title,badge,doubanLink,correction,row,detail:true,visible:true,loaded:false,loading:false};
       badge.addEventListener('click',event => {
         event.stopPropagation();
-        if (!item.data) { event.preventDefault(); if (item.detailKey) detailAction(item); else edit(item); }
+        if (!item.data) { event.preventDefault(); if (item.detailKey) detailAction(item,true); else edit(item); }
       });
       doubanLink.addEventListener('click',event => event.stopPropagation());
       badge.addEventListener('keydown',event => {
-        if (!item.data && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); event.stopPropagation(); if (item.detailKey) detailAction(item); else edit(item); }
+        if (!item.data && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); event.stopPropagation(); if (item.detailKey) detailAction(item,true); else edit(item); }
       });
       correction.addEventListener('click',event => { event.preventDefault(); event.stopPropagation(); edit(item,true); });
       row.append(badge,doubanLink,correction); cards.set(root,item); paint(item,null,'IMDb 等待查询');
